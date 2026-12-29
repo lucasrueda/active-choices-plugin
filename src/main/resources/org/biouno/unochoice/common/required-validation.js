@@ -110,15 +110,23 @@
         validate(paramName, label, form);
     }
 
-    document.addEventListener("DOMContentLoaded", () => {
-        document.querySelectorAll(".ac-required-data-holder").forEach((holder) => {
+    function start() {
+        document.querySelectorAll(".ac-required-data-holder:not([data-ac-initialized])").forEach((holder) => {
+            holder.dataset.acInitialized = "true";
             const { paramName, paramLabel } = holder.dataset;
             if (!paramName) return;
             const form = holder.closest("form");
             if (form) forms.add(form);
             attachToContainer(paramName, paramLabel || paramName, form);
         });
-    });
+    }
+
+    // In the Build with Parameters dialog DOMContentLoaded has already fired (#1054).
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", start);
+    } else {
+        start();
+    }
 
     // After a cascade update the loading guard re-enables the buttons it disabled, which would
     // override this script; re-apply the required state so an emptied parameter keeps Build disabled.

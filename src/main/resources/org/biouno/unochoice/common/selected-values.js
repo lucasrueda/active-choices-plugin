@@ -44,8 +44,17 @@
     if (typeof module !== "undefined" && module.exports) {
         module.exports = { selectedLabels, render, init };
     } else {
-        window.addEventListener("DOMContentLoaded", () => {
-            document.querySelectorAll(".ac-selected-values").forEach(init);
-        });
+        const start = () => {
+            document.querySelectorAll(".ac-selected-values:not([data-ac-initialized])").forEach((box) => {
+                box.dataset.acInitialized = "true";
+                init(box);
+            });
+        };
+        // In the Build with Parameters dialog DOMContentLoaded has already fired (#1054).
+        if (document.readyState === "loading") {
+            window.addEventListener("DOMContentLoaded", start);
+        } else {
+            start();
+        }
     }
 })();

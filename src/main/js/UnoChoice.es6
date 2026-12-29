@@ -64,7 +64,6 @@ window.cancelIdleCallback =
             clearTimeout(id);
         };
 
-jQuery3.noConflict();
 /**
  * <h2>Uno Choice Javascript module.</h2>
  *
@@ -81,7 +80,8 @@ jQuery3.noConflict();
  * @author Bruno P. Kinoshita <brunodepaulak@yahoo.com.br>
  * @since 0.20
  */
-var UnoChoice = UnoChoice || (jQuery3 => {
+let UnoChoice;
+const createUnoChoice = (jQuery3 => {
     let util = new Util(jQuery3);
     // Keeps Build disabled while any parameter is updating (JENKINS-73556).
     let loadingGuard = new LoadingGuard(document);
@@ -891,6 +891,8 @@ var UnoChoice = UnoChoice || (jQuery3 => {
     function makeStaplerProxy2(url, staplerCrumb, methods) {
         if (url.substring(url.length - 1) !== '/') url+='/';
         let proxy = {};
+        // Lets resolveStaplerProxy tell this proxy from the one Jenkins core creates.
+        Object.defineProperty(proxy, '__unoChoiceProxy', {value: true});
         let stringify;
         if (Object.toJSON) // needs to use Prototype.js if it's present. See commit comment for discussion
             stringify = Object.toJSON;  // from prototype
@@ -1150,7 +1152,269 @@ var UnoChoice = UnoChoice || (jQuery3 => {
         }
     }
 
+    // --- Start-up of the parameters rendered in a page or in a dialog (#1054)
+    //
+    // Jenkins' "Build with Parameters" dialog (the default job page since 2.596) fetches the parameters
+    // form and inserts it with innerHTML after DOMContentLoaded has fired. Its script tags are recreated
+    // and run async, so neither DOMContentLoaded nor the order of the scripts (jQuery, this file, the
+    // adjuncts, the <st:bind> proxies) can be relied upon. The adjuncts therefore only queue
+    // "initParameters", and each parameter finds its own Stapler proxy.
+
+    /**
+     * Runs fn once the document is parsed: right away in a dialog, on DOMContentLoaded on a page.
+     */
+    function whenDomReady(fn) {
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', () => fn(), {once: true});
+        } else {
+            fn();
+        }
+    }
+
+    /**
+     * Returns the elements matching selector that were not started yet, and marks them as started,
+     * so that running an adjunct again (another parameter, the dialog opened again) is harmless.
+     */
+    function claim(selector, root) {
+        return Array.from((root || document).querySelectorAll(selector)).filter(element => {
+            if (!element.isConnected || element.dataset.acInitialized === 'true') {
+                return false;
+            }
+            element.dataset.acInitialized = 'true';
+            return true;
+        });
+    }
+
+    /**
+     * Drops the parameters of a dialog that was closed, so that they are not updated anymore.
+     */
+    function forgetDetachedParameters() {
+        for (let i = cascadeParameters.length - 1; i >= 0; i--) {
+            let element = cascadeParameters[i].getParameterElement();
+            if (element && !element.isConnected) {
+                cascadeParameters.splice(i, 1);
+            }
+        }
+    }
+
+    /**
+     * Finds the script created by &lt;st:bind var="proxyName"/&gt;: a script whose src has
+     * var=proxyName, or an inline script assigning proxyName.
+     */
+    function findBindScript(proxyName, holder) {
+        let form = holder && holder.closest ? holder.closest('form') : null;
+        let roots = form ? [form, document] : [document];
+        for (let r = 0; r < roots.length; r++) {
+            let scripts = roots[r].querySelectorAll('script');
+            for (let i = 0; i < scripts.length; i++) {
+                let script = scripts[i];
+                let src = script.getAttribute('src');
+                if (src) {
+                    try {
+                        if (new URL(src, window.location.href).searchParams.get('var') === proxyName) {
+                            return script;
+                        }
+                    } catch (e) {
+                        // not a URL we can read, so not a Stapler binding
+                    }
+                } else if (script.textContent && script.textContent.indexOf(proxyName) >= 0
+                        && new RegExp(`(^|[^\\w$])${proxyName}\\s*=`).test(script.textContent)) {
+                    return script;
+                }
+            }
+        }
+        return null;
+    }
+
+    function unquote(literal) {
+        let quote = literal.charAt(0);
+        let body = literal.substring(1, literal.length - 1);
+        if (quote === '"') {
+            try {
+                return JSON.parse(literal);
+            } catch (e) {
+                return body;
+            }
+        }
+        return body.replace(/\\(.)/g, '$1');
+    }
+
+    /**
+     * Reads url, crumb and methods from the JavaScript Stapler generates for &lt;st:bind&gt;, e.g.
+     * <code>p = makeStaplerProxy('/jenkins/$stapler/bound/1234','crumb',['doUpdate','getChoicesForUI']);</code>
+     *
+     * @return {?{url: string, crumb: string, methods: Array<string>}|null} the arguments, or null when the
+     *         object was bound as null, or undefined when the text is not a binding.
+     */
+    function parseBindScript(text) {
+        const literal = `('(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\])*")`;
+        let call = new RegExp(`makeStaplerProxy\\s*\\(\\s*${literal}\\s*,\\s*${literal}\\s*,\\s*\\[([^\\]]*)\\]`).exec(text);
+        if (call) {
+            let methods = (call[3].match(new RegExp(literal, 'g')) || []).map(unquote);
+            return {url: unquote(call[1]), crumb: unquote(call[2]), methods: methods};
+        }
+        if (/=\s*null\s*;?\s*$/.test(text.trim())) {
+            return null;
+        }
+        return undefined;
+    }
+
+    /**
+     * Wraps a proxy made by Jenkins core, whose calls return nothing, so that each call can be awaited.
+     * Only used when the &lt;st:bind&gt; script cannot be read.
+     */
+    function awaitableProxy(coreProxy) {
+        let proxy = {};
+        Object.defineProperty(proxy, '__unoChoiceProxy', {value: true});
+        Object.keys(coreProxy).forEach(methodName => {
+            if (typeof coreProxy[methodName] !== 'function') {
+                return;
+            }
+            proxy[methodName] = function() {
+                let args = Array.prototype.slice.call(arguments);
+                let callback = args.length > 0 && typeof args[args.length - 1] === 'function' ? args.pop() : null;
+                let guard = proxy.loadingGuard;
+                let done = guard ? guard.begin() : () => {};
+                return new Promise(resolve => {
+                    coreProxy[methodName].apply(coreProxy, args.concat([t => {
+                        try {
+                            if (callback) {
+                                callback(t);
+                            }
+                        } finally {
+                            done();
+                            resolve();
+                        }
+                    }]));
+                });
+            };
+        });
+        return proxy;
+    }
+
+    const later = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    /**
+     * Gets the Stapler proxy of a parameter as made by makeStaplerProxy2, whatever ran first.
+     *
+     * @param proxyName {string} the var of the parameter's &lt;st:bind&gt;
+     * @param holder {Element} the parameter's data holder, to look in its form first
+     * @return {Promise<object|null>} the proxy, or null when there is none
+     */
+    async function resolveStaplerProxy(proxyName, holder) {
+        if (!proxyName) {
+            return null;
+        }
+        // The <st:bind> script is in the markup from the start; core's proxy may take a while to appear.
+        for (let attempt = 0; attempt < 200; attempt++) {
+            let current = window[proxyName];
+            if (current && current.__unoChoiceProxy) {
+                return current;
+            }
+            let script = findBindScript(proxyName, holder);
+            if (script) {
+                let text = null;
+                let src = script.getAttribute('src');
+                if (src) {
+                    try {
+                        let response = await fetch(src, {credentials: 'same-origin'});
+                        if (response.ok) {
+                            text = await response.text();
+                        }
+                    } catch (e) {
+                        console.warn(`[${proxyName}] - resolveStaplerProxy - Could not read ${src}`, e);
+                    }
+                } else {
+                    text = script.textContent;
+                }
+                let binding = text === null ? undefined : parseBindScript(text);
+                if (binding === null) {
+                    return null;
+                }
+                if (binding) {
+                    let proxy = makeStaplerProxy2(binding.url, binding.crumb, binding.methods);
+                    window[proxyName] = proxy;
+                    return proxy;
+                }
+            }
+            if (current) {
+                let proxy = awaitableProxy(current);
+                window[proxyName] = proxy;
+                return proxy;
+            }
+            if (current === null && script) {
+                return null;
+            }
+            await later(25);
+        }
+        console.error(`[${proxyName}] - resolveStaplerProxy - No Stapler proxy found`);
+        return window[proxyName] || null;
+    }
+
+    function referencedParametersOf(holder) {
+        return (holder.dataset.referencedParameters || '').split(',').map(val => val.trim());
+    }
+
+    /**
+     * Starts the cascade and dynamic reference parameters of the document that are not started yet,
+     * in document order, once all their proxies are known.
+     */
+    async function startReactiveParameters() {
+        let holders = claim('.cascade-choice-parameter-data-holder, .dynamic-reference-parameter-data-holder');
+        if (holders.length === 0) {
+            return;
+        }
+        let proxies = await Promise.all(holders.map(holder => resolveStaplerProxy(holder.dataset.proxyName, holder)));
+        forgetDetachedParameters();
+        for (let i = 0; i < holders.length; i++) {
+            let holder = holders[i];
+            let proxy = proxies[i];
+            let {name, paramName, randomName} = holder.dataset;
+            if (!holder.isConnected || !document.getElementById(paramName)) {
+                continue;
+            }
+            try {
+                if (holder.classList.contains('cascade-choice-parameter-data-holder')) {
+                    let filterable = holder.dataset.filterable === 'true';
+                    let filterLength = parseInt(holder.dataset.filterLength);
+                    renderCascadeChoiceParameter(`#${paramName}`, filterable, name, randomName, filterLength, paramName, referencedParametersOf(holder), proxy);
+                } else {
+                    renderDynamicRenderParameter(`#${paramName}`, name, paramName, referencedParametersOf(holder), proxy);
+                    // update spinner id
+                    let rootElmt = document.getElementById(paramName);
+                    let divElmt = rootElmt ? rootElmt.querySelector('div') : null;
+                    let spinner = document.getElementById(`${paramName}-spinner`);
+                    if (divElmt && divElmt.id && spinner) {
+                        spinner.setAttribute('id', divElmt.id.split('_').pop() + '-spinner');
+                    }
+                }
+            } catch (e) {
+                console.error(`[${name}] - startReactiveParameters - Could not start the parameter`, e);
+            }
+        }
+    }
+
+    function startChoiceParameters() {
+        claim('.choice-parameter-data-holder').forEach(holder => {
+            let {paramName, filterLength} = holder.dataset;
+            renderChoiceParameter(paramName, filterLength);
+        });
+    }
+
+    /**
+     * Called by the adjuncts: starts every Active Choices parameter of the document not started yet.
+     */
+    function initParameters() {
+        whenDomReady(() => {
+            startChoiceParameters();
+            startReactiveParameters();
+        });
+    }
+
     // Deciding on what is exported and returning instance
+    instance.initParameters = initParameters;
+    instance.resolveStaplerProxy = resolveStaplerProxy;
+    instance.parseBindScript = parseBindScript;
     instance.fakeSelectRadioButton = fakeSelectRadioButton;
     instance.getParameterValue = getParameterValue;
     instance.CascadeParameter = CascadeParameter;
@@ -1164,5 +1428,68 @@ var UnoChoice = UnoChoice || (jQuery3 => {
     instance.renderCascadeChoiceParameter = renderCascadeChoiceParameter;
     instance.renderDynamicRenderParameter = renderDynamicRenderParameter;
     return instance;
-})(jQuery3);
-window.UnoChoice = UnoChoice;
+});
+
+/**
+ * The jQuery to use: jQuery3 from jquery3-api, or window.jQuery when init-constant.js ran before
+ * jquery.min.js (scripts in the dialog run in any order) and left jQuery3 undefined or uninitialized.
+ */
+function findJQuery() {
+    try {
+        // eslint-disable-next-line no-undef
+        if (typeof jQuery3 !== 'undefined' && jQuery3 && jQuery3.fn && jQuery3.fn.jquery) {
+            // eslint-disable-next-line no-undef
+            return jQuery3;
+        }
+    } catch (e) {
+        // "const jQuery3" whose initializer failed: it can never be read.
+    }
+    if (window.jQuery && window.jQuery.fn && window.jQuery.fn.jquery) {
+        return window.jQuery;
+    }
+    return null;
+}
+
+/**
+ * Runs the callbacks queued by the adjuncts in window.__unoChoiceOnReady, and every later one at once.
+ */
+function drainQueue(instance) {
+    let queued = window.__unoChoiceOnReady;
+    window.__unoChoiceOnReady = {
+        push: function() {
+            for (let i = 0; i < arguments.length; i++) {
+                try {
+                    arguments[i](instance);
+                } catch (e) {
+                    console.error('UnoChoice - a queued start-up failed', e);
+                }
+            }
+        },
+    };
+    if (Array.isArray(queued)) {
+        window.__unoChoiceOnReady.push.apply(null, queued);
+    }
+}
+
+function bootUnoChoice(attempt) {
+    if (window.UnoChoice && window.UnoChoice.initParameters) {
+        // Loaded again (dialog opened again): keep the instance that already tracks the parameters.
+        UnoChoice = window.UnoChoice;
+        drainQueue(UnoChoice);
+        return;
+    }
+    let jq = findJQuery();
+    if (!jq) {
+        if (attempt < 500) {
+            setTimeout(() => bootUnoChoice(attempt + 1), 20);
+        } else {
+            console.error('UnoChoice - jQuery was not loaded, Active Choices parameters will not work');
+        }
+        return;
+    }
+    UnoChoice = createUnoChoice(jq);
+    window.UnoChoice = UnoChoice;
+    drainQueue(UnoChoice);
+}
+
+bootUnoChoice(0);
